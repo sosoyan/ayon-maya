@@ -121,13 +121,18 @@ def unlocked(node):
         node (str): The name of the node to unlock.
     """
     has_locked = cmds.lockNode(node, query=True, lock=True)[0]
+    node_uuid = cmds.ls(node, uuid=True)[0]
     cmds.lockNode(node, lock=False)
-
     try:
         yield
 
     finally:
-        cmds.lockNode(node, lock=has_locked)
+        if not cmds.objExists(node):
+            # Node might have been renamed or deleted; try and find it by uuid.
+            nodes_from_id = cmds.ls(node_uuid, long=True) or []
+            node = nodes_from_id[0] if nodes_from_id else None
+        if node:
+            cmds.lockNode(node, lock=has_locked)
 
 
 @contextlib.contextmanager
@@ -726,7 +731,9 @@ def imprint(node, data):
             set_type = {"keyable": False, "channelBox": True}
             value = 0  # enum default
         else:
-            raise TypeError("Unsupported type: %r" % type(value))
+            raise TypeError(
+                f"Unsupported type for '{node}.{key}': {type(value)}"
+            )
 
         cmds.addAttr(node, longName=key, **add_type)
         cmds.setAttr(node + "." + key, value, **set_type)
@@ -1147,21 +1154,27 @@ def displaySmoothness(nodes,
 
     originals = dict((node, parse(node)) for node in nodes)
 
-    try:
-        # Apply current state
-        cmds.displaySmoothness(nodes,
-                               divisionsU=divisionsU,
-                               divisionsV=divisionsV,
-                               pointsWire=pointsWire,
-                               pointsShaded=pointsShaded,
-                               polygonObject=polygonObject)
-        yield
-    finally:
-        # Revert state
-        _iteritems = getattr(originals, "iteritems", originals.items)
-        for node, state in _iteritems():
-            if state:
-                cmds.displaySmoothness(node, **state)
+    # Temporarily disable the smooth warning dialog for meshes
+    meshes = cmds.ls(nodes, type="mesh") or []
+    disable_smooth_warn = {f"{mesh}.smoothWarn": False for mesh in meshes}
+
+    with attribute_values(disable_smooth_warn):
+        try:
+            # Apply current state
+            cmds.displaySmoothness(
+                nodes,
+                divisionsU=divisionsU,
+                divisionsV=divisionsV,
+                pointsWire=pointsWire,
+                pointsShaded=pointsShaded,
+                polygonObject=polygonObject,
+            )
+            yield
+        finally:
+            # Revert state
+            for node, state in originals.items():
+                if state:
+                    cmds.displaySmoothness(node, **state)
 
 
 @contextlib.contextmanager
@@ -3322,7 +3335,7 @@ def get_attr_in_layer(attr, layer, as_string=True):
                                        source=False,
                                        destination=True,
                                        type="renderLayer") or []
-    connections = filter(lambda x: x.endswith(".plug"), connections)
+    connections = [x for x in connections if x.endswith(".plug")]
     if not connections:
         return cmds.getAttr(attr)
 
@@ -4335,6 +4348,88 @@ def get_creator_identifier(node: str) -> str | None:
     return get_attribute(f"{node}.creator_identifier")
 
 
+def update_animation_instance(
+    container: dict,
+    context: dict,
+    namespace: str
+) -> None:
+    """Update the name of animation instance
+
+    Args:
+        container (dict): container
+        context (dict): context
+        namespace (str): namespace
+    """
+    members = get_container_members(container)
+    object_sets = set()
+    for member in members:
+        object_sets.update(
+            cmds.listSets(object=member, extendToShape=False) or []
+        )
+    object_sets = cmds.ls(object_sets, type="objectSet")
+    create_context = CreateContext(registered_host(), discover_publish_plugins=False)
+    animation_creator_identifier = "io.openpype.creators.maya.animation"
+    animation_creator = create_context.creators.get(animation_creator_identifier)
+    variant = get_rig_animation_instance_variant(context, namespace)
+    target_name = animation_creator.get_product_name(
+        project_name=create_context.get_current_project_name(),
+        folder_entity=create_context.get_current_folder_entity(),
+        task_entity=create_context.get_current_task_entity(),
+        variant=variant,
+        instance=None
+    )
+
+    for object_set in object_sets:
+        # Ignore referenced object sets
+        if cmds.referenceQuery(object_set, isNodeReferenced=True):
+            continue
+        # Then only here confirm whether this is an animation instance, if so
+        # then we will want to auto-remove the instance
+        if get_creator_identifier(object_set) == animation_creator_identifier:
+            new_objectset = cmds.rename(object_set, target_name)
+            set_attribute(node=new_objectset, attribute="productName", value=new_objectset)
+
+
+def get_rig_animation_instance_variant(context, namespace, options=None)-> str:
+    folder_entity = context["folder"]
+    product_entity = context["product"]
+    product_type = product_entity["productType"]
+    product_base_type = product_entity.get("productBaseType")
+    if not product_base_type:
+        product_base_type = product_type
+    product_name = product_entity["name"]
+
+    options = options or {}
+    custom_product_name = options.get("animationProductName")
+    if custom_product_name:
+        for old_key, new_key in (
+            ("{family}", "{product[basetype]}"),
+            ("{asset}", "{folder[name]}"),
+            ("{subset}", "asset"),
+        ):
+            if old_key in custom_product_name:
+                log.warning(f"Using deprecated template key '{old_key}'")
+                custom_product_name = custom_product_name.replace(
+                    old_key, new_key
+                )
+
+        formatting_data = {
+            "folder": {
+                "name": folder_entity["name"]
+            },
+            "product": {
+                "name": product_name,
+                "type": product_type,
+                "basetype": product_base_type,
+            },
+        }
+        return get_custom_namespace(
+            custom_product_name.format(**formatting_data)
+        )
+
+    return namespace
+
+
 def create_rig_animation_instance(
     nodes, context, namespace, options=None, log=None
 ):
@@ -4383,43 +4478,10 @@ def create_rig_animation_instance(
     )
     assert roots, "No root nodes in rig, this is a bug."
 
-    folder_entity = context["folder"]
-    product_entity = context["product"]
-    product_type = product_entity["productType"]
-    product_base_type = product_entity.get("productBaseType")
-    if not product_base_type:
-        product_base_type = product_type
-    product_name = product_entity["name"]
-
-    custom_product_name = options.get("animationProductName")
-    if custom_product_name:
-        for old_key, new_key in (
-            ("{family}", "{product[basetype]}"),
-            ("{asset}", "{folder[name]}"),
-            ("{subset}", "asset"),
-        ):
-            if old_key in custom_product_name:
-                log.warning(f"Using deprecated template key '{old_key}'")
-                custom_product_name = custom_product_name.replace(
-                    old_key, new_key
-                )
-
-        formatting_data = {
-            "folder": {
-                "name": folder_entity["name"]
-            },
-            "product": {
-                "name": product_name,
-                "type": product_type,
-                "basetype": product_base_type,
-            },
-        }
-        namespace = get_custom_namespace(
-            custom_product_name.format(**formatting_data)
-        )
+    variant = get_rig_animation_instance_variant(context, namespace, options=options)
 
     if log:
-        log.info("Creating product: {}".format(namespace))
+        log.info("Creating product: {}".format(variant))
 
     # Fill creator identifier
     creator_identifier = "io.openpype.creators.maya.animation"
@@ -4434,7 +4496,7 @@ def create_rig_animation_instance(
         cmds.select(rig_sets + roots, noExpand=True)
         create_context.create(
             creator_identifier=creator_identifier,
-            variant=namespace,
+            variant=variant,
             pre_create_data={
                 "use_selection": True,
                 "lock_instance": options.get("lock_instance", False)
@@ -4456,6 +4518,8 @@ def create_camera_instance(
     """
     if options is None:
         options = {}
+    if log is None:
+        log = logging.getLogger(__name__)
 
     referenced_nodes: list[str] = [
         node for node in nodes 
