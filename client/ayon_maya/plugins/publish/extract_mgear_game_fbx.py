@@ -14,6 +14,19 @@ except ImportError:
 from maya import cmds
 
 
+def get_geo_root_names():
+    """Return the mGear geo roots as plain node names.
+
+    Since mGear 5.4, ``utils.get_geo_root()`` returns pymaya node objects
+    instead of strings. The export config is written as text into a MEL
+    script run by a batch Maya, so it must hold names only. ``name()`` is
+    used rather than ``str()``, which gives the long name ("|geo") and
+    breaks the path handling in ``fbx_batch``.
+    """
+    geo_roots = utils.get_geo_root() or []
+    return [g.name() if hasattr(g, "name") else str(g) for g in geo_roots]
+
+
 def get_all_children(obj):
 
     children = cmds.listRelatives(obj, children=True, fullPath=True) or []
@@ -282,7 +295,7 @@ class ExtractMgearSkeletalMesh(ExtractMgearGame):
            
             if self.is_active(instance.data):
                 
-                geo_roots = utils.get_geo_root()
+                geo_roots = get_geo_root_names()
                 jnt_roots =  utils.get_joint_root()
 
                 if geo_roots and jnt_roots:
@@ -408,7 +421,7 @@ class ExtractMgearAnimation(ExtractMgearGame):
            
             if self.is_active(instance.data):
 
-                geo_roots = utils.get_geo_root()
+                geo_roots = get_geo_root_names()
                 jnt_roots =  utils.get_joint_root()
 
                 if geo_roots and jnt_roots:
